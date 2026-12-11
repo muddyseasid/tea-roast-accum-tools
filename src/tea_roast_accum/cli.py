@@ -24,6 +24,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("demo", help="Run synthetic tea roasting pipeline and print JSON summary")
     sub.add_parser("run", help="Alias for demo")
 
+    sub.add_parser(
+        "lot-demo",
+        help="Run morning-dew/noon-sun mixed-drum lot release, packing plan, and split-order equivalence",
+    )
+
     bench_p = sub.add_parser("bench", help="Run throughput, P95 latency, and tracemalloc benchmark")
     bench_p.add_argument("--items", type=int, default=400, help="Total synthetic samples to stream")
     bench_p.add_argument("--batches", type=int, default=10, help="Number of streaming batches")
@@ -56,6 +61,19 @@ def run_cli(
             if emit_stdout:
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
             return (0 if payload.get("parity_passed") else 2), payload
+
+        if cmd == "lot-demo":
+            payload = orchestrator.run_lot_scenario()
+            if emit_stdout:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            equiv = payload.get("split_order_equivalence", {})
+            ok = bool(equiv.get("passed"))
+            releases = payload.get("mixed_submission", {}).get("lot_releases", [])
+            ok = ok and any(
+                lot.get("harvest_lot") == "LOT-NOON-SUN" and lot.get("released")
+                for lot in releases
+            )
+            return (0 if ok else 2), payload
 
         if cmd == "bench":
             payload = orchestrator.run_benchmark(

@@ -180,6 +180,39 @@ def build_batch_delta(
     )
 
 
+def reduce_gradient_only_state(
+    samples: Sequence[ScaledTeaSample],
+    epoch_config: RuleEpochConfig,
+    packing_policy: str = "canonical",
+) -> MergedDrumState:
+    """Reduce only rolling-gradient micro totals needed by the press bank.
+
+    The rolling accumulator consumes ``active_count`` and the exact integer
+    ``grad_ox/grad_press`` sums per drum; scaled feature channels and ferm
+    energy are irrelevant to it, so skipping their micro conversion keeps the
+    release-gated rolling path linear and light.
+    """
+    buckets: dict[str, DrumMicroBucket] = {}
+    for item in sorted(samples, key=lambda s: s.canonical_key):
+        prev = buckets.get(item.drum_id, DrumMicroBucket(drum_id=item.drum_id))
+        if not item.active:
+            step = DrumMicroBucket(drum_id=item.drum_id, masked_count=1)
+        else:
+            step = DrumMicroBucket(
+                drum_id=item.drum_id,
+                active_count=1,
+                grad_ox_sum_micro=float_to_micro(item.grad_ox),
+                grad_press_sum_micro=float_to_micro(item.grad_press),
+            )
+        buckets[item.drum_id] = combine_drum_buckets(prev, step)
+    ordered = {k: buckets[k] for k in sorted(buckets)}
+    return MergedDrumState(
+        rule_epoch=epoch_config.rule_epoch, packing_policy=packing_policy,
+        drum_buckets=ordered, retracted_keys=frozenset(),
+        numeric_digest=compute_numeric_digest(epoch_config.rule_epoch, ordered),
+    )
+
+
 def retract_batch_delta(base_state: MergedDrumState, delta: BatchMergeDelta) -> MergedDrumState:
     """Idempotently retract a late or invalid batch delta from base_state."""
     if delta.batch_key in base_state.retracted_keys:

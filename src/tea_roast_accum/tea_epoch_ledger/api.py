@@ -53,6 +53,43 @@ CREATE TABLE IF NOT EXISTS ferm_snapshots (
     watermark_ms INTEGER NOT NULL,
     created_at_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS tea_sample_store (
+    rule_epoch INTEGER NOT NULL,
+    canonical_key TEXT NOT NULL,
+    batch_key TEXT NOT NULL,
+    harvest_lot TEXT NOT NULL,
+    drum_id TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    active INTEGER NOT NULL,
+    mask_reason TEXT NOT NULL DEFAULT 'valid',
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (rule_epoch, canonical_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS batch_sample_index (
+    batch_key TEXT NOT NULL,
+    rule_epoch INTEGER NOT NULL,
+    canonical_key TEXT NOT NULL,
+    harvest_lot TEXT NOT NULL,
+    PRIMARY KEY (batch_key, canonical_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS batch_release_records (
+    batch_key TEXT PRIMARY KEY,
+    rule_epoch INTEGER NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lot_release_state (
+    rule_epoch INTEGER NOT NULL,
+    harvest_lot TEXT NOT NULL,
+    batch_key TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (rule_epoch, harvest_lot)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS service_meta (
+    meta_key TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL
+);
 """
 
 _INSERT_EPOCH_SQL = (
@@ -248,6 +285,207 @@ class TeaEpochLedger:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM ferm_snapshots ORDER BY snapshot_id DESC LIMIT ?", (int(limit),)).fetchall()
             return [self._row_to_snapshot(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Lot-centric sample store, release envelopes, and service metadata
+    # ------------------------------------------------------------------
+
+    def store_batch_samples(self, rows: Sequence[dict[str, Any]]) -> None:
+        """Persist every classified sample of a batch and its batch->key index.
+
+        Canonical keys are unique per rule epoch; duplicate deliveries keep the
+        first stored row while every batch still owns an index entry so that
+        retraction can use reference counting across overlapping batches.
+        """
+        if not rows:
+            return
+        sample_params = [
+            (
+                int(r["rule_epoch"]),
+                str(r["canonical_key"]),
+                str(r["batch_key"]),
+                str(r["harvest_lot"]),
+                str(r["drum_id"]),
+                int(r["ts_ms"]),
+                1 if bool(r["active"]) else 0,
+                str(r.get("mask_reason", "valid")),
+                str(r["payload_json"]),
+            )
+            for r in rows
+        ]
+        index_params = [
+            (str(r["batch_key"]), int(r["rule_epoch"]), str(r["canonical_key"]), str(r["harvest_lot"]))
+            for r in rows
+        ]
+        with self._immediate_tx() as cur:
+            cur.executemany(
+                "INSERT OR IGNORE INTO tea_sample_store (rule_epoch, canonical_key, batch_key, "
+                "harvest_lot, drum_id, ts_ms, active, mask_reason, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                sample_params,
+            )
+            cur.executemany(
+                "INSERT OR IGNORE INTO batch_sample_index (batch_key, rule_epoch, canonical_key, harvest_lot) "
+                "VALUES (?, ?, ?, ?)",
+                index_params,
+            )
+
+    def retract_batch_samples(self, batch_key: str) -> dict[str, Any]:
+        """Remove a retracted batch's index entries and unreferenced sample rows.
+
+        Returns the canonical keys and harvest lots that were affected so the
+        caller can recompute lot-local fermentation releases.
+        """
+        with self._immediate_tx() as cur:
+            index_rows = cur.execute(
+                "SELECT canonical_key, harvest_lot FROM batch_sample_index WHERE batch_key = ?",
+                (str(batch_key),),
+            ).fetchall()
+            keys = [str(r["canonical_key"]) for r in index_rows]
+            lots = sorted({str(r["harvest_lot"]) for r in index_rows})
+            cur.execute("DELETE FROM batch_sample_index WHERE batch_key = ?", (str(batch_key),))
+            removed_keys: list[str] = []
+            for key in keys:
+                remaining = cur.execute(
+                    "SELECT COUNT(*) AS cnt FROM batch_sample_index WHERE canonical_key = ?", (key,)
+                ).fetchone()["cnt"]
+                if int(remaining) == 0:
+                    cur.execute("DELETE FROM tea_sample_store WHERE canonical_key = ?", (key,))
+                    removed_keys.append(key)
+            return {"batch_key": str(batch_key), "keys": keys, "removed_keys": removed_keys, "lots": lots}
+
+    def load_lot_sample_payloads(self, rule_epoch: int, harvest_lot: str) -> list[dict[str, Any]]:
+        """Load all stored sample payloads for one lot in canonical key order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json, active, mask_reason FROM tea_sample_store "
+                "WHERE rule_epoch = ? AND harvest_lot = ? ORDER BY canonical_key ASC",
+                (int(rule_epoch), str(harvest_lot)),
+            ).fetchall()
+            return [
+                {
+                    "payload": json.loads(str(r["payload_json"])),
+                    "active": bool(int(r["active"])),
+                    "mask_reason": str(r["mask_reason"]),
+                }
+                for r in rows
+            ]
+
+    def list_lot_sample_counts(self, rule_epoch: int) -> dict[str, dict[str, int]]:
+        """Return per-lot stored sample counts grouped by active/masked/future."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT harvest_lot, active, mask_reason, COUNT(*) AS cnt "
+                "FROM tea_sample_store WHERE rule_epoch = ? GROUP BY harvest_lot, active, mask_reason",
+                (int(rule_epoch),),
+            ).fetchall()
+        counts: dict[str, dict[str, int]] = {}
+        for row in rows:
+            lot = str(row["harvest_lot"])
+            bucket = counts.setdefault(lot, {"active": 0, "masked": 0, "future": 0})
+            reason = str(row["mask_reason"])
+            cnt = int(row["cnt"])
+            if int(row["active"]) == 1:
+                bucket["active"] += cnt
+            elif reason == "future_watermark":
+                bucket["future"] += cnt
+            else:
+                bucket["masked"] += cnt
+        return counts
+
+    def put_batch_release(self, batch_key: str, rule_epoch: int, result_json: str) -> bool:
+        """Persist the authoritative lot-release envelope for a batch key.
+
+        Returns True when this call stored the envelope; False when an identical
+        key already had one (concurrent/restart retry wins the first writer).
+        """
+        with self._immediate_tx() as cur:
+            existing = cur.execute(
+                "SELECT batch_key FROM batch_release_records WHERE batch_key = ?", (str(batch_key),)
+            ).fetchone()
+            if existing is not None:
+                return False
+            cur.execute(
+                "INSERT INTO batch_release_records (batch_key, rule_epoch, result_json, created_at_ms) "
+                "VALUES (?, ?, ?, ?)",
+                (str(batch_key), int(rule_epoch), result_json, _now_ms()),
+            )
+            return True
+
+    def get_batch_release(self, batch_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT result_json FROM batch_release_records WHERE batch_key = ?", (str(batch_key),)
+            ).fetchone()
+            return None if row is None else json.loads(str(row["result_json"]))
+
+    def upsert_lot_release(self, rule_epoch: int, harvest_lot: str, batch_key: str, payload_json: str) -> None:
+        with self._immediate_tx() as cur:
+            cur.execute(
+                "INSERT INTO lot_release_state (rule_epoch, harvest_lot, batch_key, payload_json, updated_at_ms) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(rule_epoch, harvest_lot) DO UPDATE SET batch_key=excluded.batch_key, "
+                "payload_json=excluded.payload_json, updated_at_ms=excluded.updated_at_ms",
+                (int(rule_epoch), str(harvest_lot), str(batch_key), payload_json, _now_ms()),
+            )
+
+    def list_lot_releases(self, rule_epoch: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM lot_release_state WHERE rule_epoch = ? ORDER BY harvest_lot ASC",
+                (int(rule_epoch),),
+            ).fetchall()
+            return [json.loads(str(r["payload_json"])) for r in rows]
+
+    def delete_lot_release(self, rule_epoch: int, harvest_lot: str) -> None:
+        with self._immediate_tx() as cur:
+            cur.execute(
+                "DELETE FROM lot_release_state WHERE rule_epoch = ? AND harvest_lot = ?",
+                (int(rule_epoch), str(harvest_lot)),
+            )
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._immediate_tx() as cur:
+            cur.execute(
+                "INSERT INTO service_meta (meta_key, meta_value) VALUES (?, ?) "
+                "ON CONFLICT(meta_key) DO UPDATE SET meta_value=excluded.meta_value",
+                (str(key), str(value)),
+            )
+
+    def set_meta_many(self, items: dict[str, str]) -> None:
+        if not items:
+            return
+        params = [(str(k), str(v)) for k, v in items.items()]
+        with self._immediate_tx() as cur:
+            cur.executemany(
+                "INSERT INTO service_meta (meta_key, meta_value) VALUES (?, ?) "
+                "ON CONFLICT(meta_key) DO UPDATE SET meta_value=excluded.meta_value",
+                params,
+            )
+
+    def upsert_lot_releases_many(self, rows: Sequence[tuple[int, str, str, str]]) -> None:
+        """Batch upsert (epoch, lot, batch_key, payload_json) release rows."""
+        if not rows:
+            return
+        now = _now_ms()
+        with self._immediate_tx() as cur:
+            cur.executemany(
+                "INSERT INTO lot_release_state (rule_epoch, harvest_lot, batch_key, payload_json, updated_at_ms) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(rule_epoch, harvest_lot) DO UPDATE SET batch_key=excluded.batch_key, "
+                "payload_json=excluded.payload_json, updated_at_ms=excluded.updated_at_ms",
+                [(int(ep), str(lot), str(batch_key), str(payload), now) for ep, lot, batch_key, payload in rows],
+            )
+
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT meta_value FROM service_meta WHERE meta_key = ?", (str(key),)).fetchone()
+            return default if row is None else str(row["meta_value"])
+
+    def all_meta(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT meta_key, meta_value FROM service_meta").fetchall()
+            return {str(r["meta_key"]): str(r["meta_value"]) for r in rows}
 
     def summary(self) -> dict[str, Any]:
         with self._lock:

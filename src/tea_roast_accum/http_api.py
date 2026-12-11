@@ -15,7 +15,22 @@ ROUTE_TABLE: tuple[dict[str, str], ...] = (
     {
         "method": "POST",
         "path": "/api/v1/tea/batches",
-        "summary": "Submit fixation drum and rolling press batch for aligned accumulation",
+        "summary": "Submit lot-centric fixation/rolling batch with per-lot release and drum packing plan",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/tea/lots",
+        "summary": "Inspect durable per-harvest-lot fermentation degrees, release decisions, and packing plan",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/tea/lot-releases",
+        "summary": "Alias of /api/v1/tea/lots: per-lot release verdicts and packing arrangement",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/tea/release-plan",
+        "summary": "Inspect the latest mixed/separate drum packing plan with rationale",
     },
     {
         "method": "GET",
@@ -63,6 +78,19 @@ class TeaHttpRouter:
             if verb == "GET" and path == "/api/v1/tea/ledger":
                 limit = int(query.get("limit", ["20"])[0])
                 return int(HTTPStatus.OK), self._orchestrator.get_ledger_view(limit=limit)
+            if verb == "GET" and path == "/api/v1/tea/lots":
+                return int(HTTPStatus.OK), self._orchestrator.get_lot_release_view()
+            if verb == "GET" and path == "/api/v1/tea/lot-releases":
+                return int(HTTPStatus.OK), self._orchestrator.get_lot_release_view()
+            if verb == "GET" and path == "/api/v1/tea/release-plan":
+                lot_view = self._orchestrator.get_lot_release_view()
+                return int(HTTPStatus.OK), {
+                    "active_epoch": lot_view["active_epoch"],
+                    "watermark_ms": lot_view["watermark_ms"],
+                    "lots": lot_view["lots"],
+                    "lot_releases": lot_view["lot_releases"],
+                    "packing_plan": lot_view["packing_plan"],
+                }
             if verb == "GET" and path == "/api/v1/tea/audit":
                 return int(HTTPStatus.OK), self._orchestrator.get_audit_view()
             if verb == "POST" and path == "/api/v1/tea/batches":
@@ -78,6 +106,25 @@ class TeaHttpRouter:
                 if not isinstance(retract_keys, list):
                     raise ValueError("'retract_keys' must be a JSON array")
                 packing_policy = str(payload.get("packing_policy", "canonical"))
+                packing_mode = payload.get("packing_mode")
+                if packing_mode is not None:
+                    packing_mode = str(packing_mode)
+                packing_opts = payload.get("packing")
+                if isinstance(packing_opts, dict):
+                    packing_mode = str(packing_opts.get("mode", packing_mode or "auto"))
+                    if "available_drums" not in payload and "available_drums" in packing_opts:
+                        payload["available_drums"] = packing_opts["available_drums"]
+                    if "drum_count" not in payload and "drum_count" in packing_opts:
+                        payload["drum_count"] = packing_opts["drum_count"]
+                    if "drum_capacity" not in payload and "drum_capacity" in packing_opts:
+                        payload["drum_capacity"] = packing_opts["drum_capacity"]
+                available_drums = payload.get("available_drums")
+                if available_drums is not None and not isinstance(available_drums, (list, str, int)):
+                    raise ValueError("'available_drums' must be a drum id list, count integer, or comma string")
+                drum_count_raw = payload.get("drum_count")
+                drum_count = None if drum_count_raw is None else int(drum_count_raw)
+                drum_capacity_raw = payload.get("drum_capacity", payload.get("max_lots_per_drum"))
+                drum_capacity = None if drum_capacity_raw is None else int(drum_capacity_raw)
                 result = self._orchestrator.submit_batch(
                     batch_key=batch_key,
                     raw_samples=samples,
@@ -85,6 +132,10 @@ class TeaHttpRouter:
                     micro_batch_size=micro_batch_size,
                     retract_keys=[str(k) for k in retract_keys],
                     packing_policy=packing_policy,
+                    available_drums=available_drums,
+                    drum_count=drum_count,
+                    drum_capacity=drum_capacity,
+                    packing_mode=packing_mode,
                 )
                 return int(HTTPStatus.OK), result
             if verb == "POST" and path == "/api/v1/tea/rollback":
@@ -136,6 +187,13 @@ def create_server(
     """Create a ThreadingHTTPServer bound to TeaHttpRouter."""
     router = TeaHttpRouter(orchestrator)
 
+    class _BoundedThreadingServer(ThreadingHTTPServer):
+        # Concurrent retry fan-outs (restart/duplicate delivery) must not be
+        # refused while the single orchestrator lock serializes processing.
+        request_queue_size = 128
+        daemon_threads = True
+        allow_reuse_address = True
+
     class _Handler(BaseHTTPRequestHandler):
         def _handle(self, method: str) -> None:
             content_len = int(self.headers.get("Content-Length", "0") or "0")
@@ -157,4 +215,4 @@ def create_server(
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
-    return ThreadingHTTPServer((host, int(port)), _Handler)
+    return _BoundedThreadingServer((host, int(port)), _Handler)

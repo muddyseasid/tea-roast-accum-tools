@@ -56,8 +56,17 @@ leaf_trough_intake       tea_epoch_ledger
 ### 3.5 流式 O(N) 有界内存
 - 在线归约与梯度更新仅保留按滚筒/批次汇总的固定大小整数槽位和固定长度滑动审计窗口，不缓存全量历史样本矩阵，保证内存随处理样本数呈受控线性或常数级驻留。
 
+### 3.6 采批整批等价、放行闸门与混/分炒排程
+- **问题定位**：旧批次接口以“单次提交”为缩放剖面拟合边界、以累计滚筒桶为裁决边界。同一采批拆成多个 `batch_key` 乱序到达时，锚点/方差随分片集合变化；不同采批混装同一滚筒时，滚筒聚合分把两批表型差异合并，导致正常采批被连带隔离。
+- **采批并集与整批等价**：`tea_sample_store` 以 `(rule_epoch, canonical_key)` 持久化每个已分类样本，`batch_sample_index` 维护批→键引用计数（撤回按引用删除）。`lot_release.evaluate_lot_release` 对每个 `harvest_lot` 从规范并集重放与“单独整批”完全相同的链路（规范排序 → 采批内锚点平移剖面 → 定点微归约 → 漂移公式），因此分片数、到达顺序、跨批重放与同筒混装都不改变 `fermentation_degree`；进程内另设 `(epoch, lot) -> {canonical_key: sample}` 缓存避免热路径 JSON/SQL 重读，重启后首次触碰即从 SQLite 重建。
+- **掩码/迟到隔离**：`empty_trough`、`purge_cycle`、哨兵/非有限/越界样本保持 `active=False` 零贡献；`ts_ms > watermark_ms` 的样本进入 `future_quarantined` 且不进入采批并集；`retract_keys` 同时撤回旧的整数增量与采批样本并集并重算受影响采批。
+- **放行即揉捻闸门**：采批裁决为 `blocked`（发酵度 `> drift_threshold`）时，其样本不进入 `RollPressAccumulatorBank`；揉捻只消费 `released`/`watch` 采批的精确梯度微总量（`reduce_gradient_only_state` 仅转换两个梯度字段），响应与 `/audit` 的槽位可对账。
+- **混/分炒排程**：`lot_release.plan_packing` 输入各采批整批裁决与可用滚筒池，输出确定性分配、滚筒组、混筒反事实聚合分与 `reason_codes`/中文说明。`auto` 在滚筒充足且存在关注带或混筒耦合风险时分炒（一采批一筒，最少误拦、多占滚筒）；全部低漂移或滚筒不足时混炒（最少滚筒、守住节拍，容量不足显式回落并标注风险）。强制策略与 `available_drums`/`drum_capacity` 可覆盖自动选择；计划同时返回两种方案的滚筒数与权衡。
+- **重启与并发一致性**：编排层以单把可重入锁串行化“查提交→计算→落账”临界区，SQLite `BEGIN IMMEDIATE` 与 `batch_key` 主键提供跨线程/跨进程幂等；完整采批放行信封写入 `batch_release_records`，重启后的并发重试直接重放同一信封，保证放行结果逐字段一致且每键仅一次落账与揉捻计数。水位、链式摘要等服务状态写入 `service_meta` 并在启动时恢复。
+- **性能约束**：采批链路对单提交为 O(N) 额外一次按采批分组的线性归约，持久化采用单事务 `executemany` 与批量 upsert；文档化的 `cli bench` 探针路径保持不变，600/12 规模耗时与 `tracemalloc` 峰值相对初始快照不回归。
+
 ## 4. 二期演进预留扩展点
 
-1. **动态变长微批拼箱对齐**：在 `drum_batch_merge` 中预留 `packing_policy` 扩展参数，后续可按滚筒产能与含水率区间动态拼装微批，同时复用当前规范主键微单位归约保证结果不变。
+1. **动态变长微批拼箱对齐**：`drum_batch_merge` 中 `packing_policy` 已贯通归约与 `lot_release.plan_packing` 排程（`auto`/`mixed`/`separate`），后续可按滚筒产能与含水率区间动态拼装微批，同时复用当前规范主键微单位归约保证结果不变。
 2. **灰度双版本影子回滚隔离**：在 `tea_epoch_ledger` 与 `roll_press_accum` 中预留影子代际槽位接口，后续支持主版本在线裁决与候选版本影子并行累积，回滚时瞬时切换而无需重放全量历史。
 3. **自适应离群滚筒降权与增量对账快照**：在 `overferm_drift_gate` 与 `ferm_snapshots` 之间预留滚筒历史漂移衰减系数与增量检查点哈希链，后续可实现软降权平滑恢复与跨班次快速对账。
